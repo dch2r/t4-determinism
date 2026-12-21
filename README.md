@@ -57,6 +57,26 @@ Timings are medians of 50 calls, repeated over 3 rounds with the kernel order ro
 
 Open [notebooks/01_kernel_check.ipynb](notebooks/01_kernel_check.ipynb) in Colab, pick a T4 runtime and run all cells. It takes about 10 minutes and downloads a JSON file with every result. It does not pip install anything, so the Colab PyTorch stays as it is.
 
+To check that two runs gave the same bits, for example from two Colab sessions:
+
+```
+pip install -e .
+t4det-compare results/run_a.json results/run_b.json
+```
+
+It lists every kernel, dtype and shape whose row 0 hash changed, plus any change in GPU, driver, PyTorch or Triton version.
+
+## Layout
+
+```
+src/t4det/    hashing, batch invariance check, timing, run comparison
+tests/        CPU tests for the harness (pip install -e ".[dev]" then pytest)
+notebooks/    one notebook per step, made to run on a Colab T4
+results/      raw JSON from every GPU run
+```
+
+Notebooks 01 and 02 are self contained so they run on a fresh Colab runtime without installing anything. Later notebooks import `t4det`.
+
 ## Next
 
 1. Step 2: find out why FP16 is so slow on SM75 (tensor core use, register spills, block sizes) and whether a T4 friendly config keeps it batch invariant.
