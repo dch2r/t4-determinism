@@ -6,10 +6,11 @@ This project asks whether those techniques still work on an NVIDIA T4. The T4 is
 
 ## Main results so far
 
-1. **Qwen2.5 0.5B gives bitwise identical logits at every batch size on a T4 once batch invariant mode is on,** in both FP16 and FP32. Without it, 6 batch sizes gave 6 different results, and the split starts at the very first matmul.
-2. **For the full model, FP32 is the cheapest invariant route.** A 64 token forward pass costs 2.8x plain FP16 at batch 1 and 6.7x at batch 16. Invariant FP16 with the library's own config costs 73x and 264x.
-3. **The published FP16 batch invariant kernel never touches the T4's tensor cores.** On SM75, Triton 3.8 compiles its FP16 matmul to plain FMA instructions, and the default launch config spills about 5000 values out of registers into slow local memory. That is why a single FP16 matmul runs 345x to 570x slower than cuBLAS.
-4. **A different launch config makes that kernel 44x faster with the exact same bits.** All 84 configs tested gave the same bits on every shape, and every hash from step 1 came out the same in a second Colab session (50 of 50 cases).
+1. **Batch invariant mode makes Qwen2.5 0.5B bitwise batch invariant on a T4, but only until padding or decoding enters.** With equal length prompts, all batch sizes gave identical logits in FP16 and FP32. Once the target prompt is padded, or after a few decode steps with a KV cache, the bits change again. The cause is attention, which the mode does not replace.
+2. **Same bits on a different machine.** All 50 kernel cases from step 1 on Colab gave the same bits on a Kaggle T4 with a different GPU, driver, PyTorch version (2.11 vs 2.14) and Triton version (3.6 vs 3.8).
+3. **For the full model, FP32 is the cheapest invariant route.** A 64 token forward pass costs 2.8x plain FP16 at batch 1 and 6.7x at batch 16. Invariant FP16 with the library's own config costs 73x and 264x.
+4. **The published FP16 batch invariant kernel never touches the T4's tensor cores.** On SM75, Triton 3.8 compiles its FP16 matmul to plain FMA instructions, and the default launch config spills about 5000 values out of registers into slow local memory. That is why a single FP16 matmul runs 345x to 570x slower than cuBLAS.
+5. **A different launch config makes that kernel 44x faster with the exact same bits.** All 84 configs tested gave the same bits on every shape.
 
 ### Full model
 
@@ -140,6 +141,35 @@ Greedy generation of 32 tokens gave the same tokens at batch 1 and batch 8 in ev
 
 All numbers come from [results/step3_Tesla_T4_20261221-045544.json](results/step3_Tesla_T4_20261221-045544.json).
 
+## Step 4: ragged batches, padding and the KV cache
+
+[notebooks/04_ragged_batches.ipynb](notebooks/04_ragged_batches.ipynb) ran on Kaggle, on a different T4 from the Colab runs.
+
+### Same bits on a different machine
+
+The step 1 kernel check gave the same hash for all 50 cases that ran on Colab, cuBLAS included. This time the GPU, the driver (580.178 vs 580.82), PyTorch (2.11 vs 2.14) and Triton (3.6 vs 3.8) were all different. The Qwen2.5 output layer shape (896 x 151936) was added and behaved like the others. The invariant kernels gave one hash at every batch size and cuBLAS did not.
+
+### Ragged batches
+
+The target prompt, "The old lighthouse keeper climbed the stairs every evening and", is 11 tokens. It was run alone, next to 3 shorter prompts, next to 3 longer prompts, and in a batch of 8 with both. Prompts were left padded and decoding used greedy search with a KV cache for 48 tokens.
+
+| Setup | Next to shorter prompts | Next to longer prompts (target padded) |
+|---|---|---|
+| FP32, plain | logits differ | logits differ |
+| FP32, invariant mode | prompt logits same, decode logits differ from step 6 | logits differ from the start |
+| FP16, plain | logits differ | output breaks |
+| FP16, invariant mode | same at every step | output breaks |
+
+**Padding breaks invariance even with the mode on.** In FP32 with the mode, the first module whose output changed for the target was `layers.0.self_attn.o_proj`. That matmul is already invariant, so the change comes from its input, the attention result. When the target is padded, attention runs over a longer, partly masked row, and the result for the target's own positions is no longer bit for bit the same.
+
+**Decoding breaks it too, without any padding.** Next to shorter prompts the target is not padded at all, and its prompt logits were identical. But during decoding its logits changed from step 6 on, when its KV cache held 17 tokens. Only attention's batched matmul and softmax run outside the mode, so the likely cause is that one of them picks a different kernel for 4 sequences than for 1 at that length. The divergence finder only covers the prompt pass, so this part is inferred and not measured.
+
+**None of this changed the generated text in FP32.** All 48 tokens were the same in every FP32 layout, with and without the mode. The bit level differences were too small to flip a greedy choice in this example.
+
+**FP16 with left padding breaks outright on this stack.** Whenever the target was padded, FP16 output turned into a run of `!` from the first token, with and without the mode. `!` is token 0, which is what argmax returns when the logits are NaN. The likely cause is padding rows that are fully masked in FP16, which turn to NaN in layer 0 and leak into real positions through attention in layer 1. That matches the first divergence showing up in layer 1 for FP16 and layer 0 for FP32. The notebook did not save logit values, so the NaN part is not confirmed yet. Either way it is a correctness problem in FP16 eager attention with left padding (transformers 5.20), not a determinism result, and it means FP16 ragged batches could not be compared here.
+
+All numbers come from [results/step4_kaggle_Tesla_T4_20261221-054829.json](results/step4_kaggle_Tesla_T4_20261221-054829.json).
+
 ## Run it yourself
 
 Open [notebooks/01_kernel_check.ipynb](notebooks/01_kernel_check.ipynb) in Colab, pick a T4 runtime and run all cells. It takes about 10 minutes and downloads a JSON file with every result. It does not pip install anything, so the Colab PyTorch stays as it is.
@@ -166,5 +196,5 @@ The notebooks are self contained so they run on a fresh Colab runtime without in
 
 ## Next
 
-1. Ragged batches: real text prompts of different lengths with padding, plus greedy decoding with a KV cache. This is the test that could show attention breaking invariance.
+1. Batch invariant attention: compute each sequence's attention over its own tokens only, so padding and batch size cannot change it. Then rerun the ragged test, and confirm the FP16 NaN cause.
 2. Move from inference to training: does batch dependent numerics change the outcome of a small RL run on a T4, and is the difference bigger than seed noise?
