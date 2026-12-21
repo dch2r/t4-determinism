@@ -6,9 +6,26 @@ This project asks whether those techniques still work on an NVIDIA T4. The T4 is
 
 ## Main results so far
 
-1. **The published FP16 batch invariant kernel never touches the T4's tensor cores.** On SM75, Triton 3.8 compiles its FP16 matmul to plain FMA instructions, and the default launch config spills about 5000 values out of registers into slow local memory. That is why it runs 345x to 570x slower than cuBLAS.
-2. **A different launch config makes it 44x faster with the exact same bits.** Every one of the 84 configs tested gave bit for bit the same output, and those bits also matched a separate Colab session.
-3. **The cheapest route depends on batch size.** At small batches (1 to 16, typical for decoding) the retuned FP16 kernel costs 2.3x to 3.6x cuBLAS. At batch 2048 the FP32 kernel is cheaper, at 5x to 10x.
+1. **Qwen2.5 0.5B gives bitwise identical logits at every batch size on a T4 once batch invariant mode is on,** in both FP16 and FP32. Without it, 6 batch sizes gave 6 different results, and the split starts at the very first matmul.
+2. **For the full model, FP32 is the cheapest invariant route.** A 64 token forward pass costs 2.8x plain FP16 at batch 1 and 6.7x at batch 16. Invariant FP16 with the library's own config costs 73x and 264x.
+3. **The published FP16 batch invariant kernel never touches the T4's tensor cores.** On SM75, Triton 3.8 compiles its FP16 matmul to plain FMA instructions, and the default launch config spills about 5000 values out of registers into slow local memory. That is why a single FP16 matmul runs 345x to 570x slower than cuBLAS.
+4. **A different launch config makes that kernel 44x faster with the exact same bits.** All 84 configs tested gave the same bits on every shape, and every hash from step 1 came out the same in a second Colab session (50 of 50 cases).
+
+### Full model
+
+| Setup | Same logits at every batch size | Forward, batch 1 | Forward, batch 16 |
+|---|---|---|---|
+| FP16, plain PyTorch | No, 6 different | 36 ms | 73 ms |
+| FP16, invariant, library config | Yes | 2609 ms (73x) | 19381 ms (264x) |
+| FP16, invariant, retuned config | Yes | 179 ms (5.0x) | 1203 ms (16.4x) |
+| FP32, plain PyTorch | No, 6 different | 39 ms (1.1x) | 331 ms (4.5x) |
+| FP32, invariant | Yes | 101 ms (2.8x) | 495 ms (6.7x) |
+
+Each prompt is 64 tokens, so batch 16 is 1024 tokens. Ratios are against plain FP16. Details are in step 3 below.
+
+### Single matmuls
+
+At the level of a single matmul the cheapest route depends on batch size. At 16 rows the retuned FP16 kernel costs 2.3x to 3.6x cuBLAS. At 2048 rows the FP32 kernel is cheaper, at 5x to 10x.
 
 | Shape (K x N) | Batch | cuBLAS FP16 | Invariant FP16, default | Invariant FP16, retuned | Invariant FP32 |
 |---|---|---|---|---|---|
@@ -87,6 +104,32 @@ All 84 configs gave the identical row 0 hash on the 1024 x 3072 test. That hash 
 
 All numbers come from [results/step2_Tesla_T4_20261221-043341.json](results/step2_Tesla_T4_20261221-043341.json). cuBLAS FP16 timings at batch 2048 on 4096 x 4096 varied from 1.7 ms to 3.4 ms across runs, so ratios against cuBLAS carry about 20 percent noise.
 
+## Step 3: a full model and a second session
+
+[notebooks/03_full_model.ipynb](notebooks/03_full_model.ipynb) ran in a new Colab session.
+
+### Same bits in a new session
+
+Part A reran the step 1 kernel check with the same inputs. All 50 cases that ran in step 1 gave the same row 0 hash at every batch size, for every kernel, cuBLAS included. The driver, PyTorch and Triton versions were the same in both sessions. Step 1 did not record the GPU's ID, so I cannot say whether both runs landed on the same physical T4.
+
+Part A2 ran the default FP16 config and the two retuned configs on all five shapes and all 14 batch sizes. Every config and every batch size gave the same hash, and it matched the step 1 hash for each shape. This settles the open point from step 2.
+
+### Qwen2.5 0.5B
+
+The model ran with `eager` attention on prompts of 64 random token ids, all the same length so there is no padding. Row 0 is always the same prompt and the other rows are different prompts. Batch sizes were 1, 2, 3, 4, 8 and 16.
+
+With plain PyTorch the logits for row 0 changed with every batch size, in FP16 and in FP32. A hook on every module found the first difference in `layers.0.self_attn.q_proj`, the first matmul in the model.
+
+With batch invariant mode on, all six batch sizes gave the same logits hash, in FP16 and FP32. The mode only replaces matmul, log softmax and mean. Attention's batched matmul and softmax still run on stock PyTorch, and they did not break invariance here.
+
+The library config and the retuned config gave the same logits hash for the whole model, so the step 2 retune carries over to a real model without changing a single bit. It cuts a batch 16 forward pass from 19.4 s to 1.2 s.
+
+Against plain FP32 at batch 1, both invariant FP16 setups agreed on the top token at all 64 positions, with a largest logit difference of 0.38. Plain FP16 agreed at 63 of 64 positions. Invariant FP32 was within 0.0004 of plain FP32.
+
+Greedy generation of 32 tokens gave the same tokens at batch 1 and batch 8 in every setup, plain ones included. Random token prompts make the model repeat itself, so this test was too easy to tell the setups apart. A test with real text prompts is still to do.
+
+All numbers come from [results/step3_Tesla_T4_20261221-045544.json](results/step3_Tesla_T4_20261221-045544.json).
+
 ## Run it yourself
 
 Open [notebooks/01_kernel_check.ipynb](notebooks/01_kernel_check.ipynb) in Colab, pick a T4 runtime and run all cells. It takes about 10 minutes and downloads a JSON file with every result. It does not pip install anything, so the Colab PyTorch stays as it is.
@@ -113,5 +156,5 @@ The notebooks are self contained so they run on a fresh Colab runtime without in
 
 ## Next
 
-1. Run step 1 again on a fresh runtime and compare all hashes across sessions with `t4det-compare`.
-2. Step 3: a full model. Does Qwen2.5 0.5B give bitwise identical logits across batch sizes on a T4, and what does a forward pass cost with the retuned FP16 kernel compared to FP32?
+1. Generation with real text prompts, and timing of single token decode steps.
+2. Move from inference to training: does batch dependent numerics change the outcome of a small RL run on a T4, and is the difference bigger than seed noise?
