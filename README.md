@@ -109,7 +109,7 @@ notebooks/    one notebook per step, made to run on a Colab T4
 results/      raw JSON from every GPU run
 ```
 
-Notebooks 01 and 02 are self contained so they run on a fresh Colab runtime without installing anything. Later notebooks import `t4det`.
+The notebooks are self contained so they run on a fresh Colab runtime without installing anything. `t4det` holds the same logic as a tested package for use outside Colab.
 
 ## Next
 
