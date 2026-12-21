@@ -157,16 +157,18 @@ The target prompt, "The old lighthouse keeper climbed the stairs every evening a
 |---|---|---|
 | FP32, plain | logits differ | logits differ |
 | FP32, invariant mode | prompt logits same, decode logits differ from step 6 | logits differ from the start |
-| FP16, plain | logits differ | output breaks |
-| FP16, invariant mode | same at every step | output breaks |
+| FP16, plain | logits differ | output breaks (eager attention, see below) |
+| FP16, invariant mode | same at every step, see below | output breaks (eager attention, see below) |
 
 **Padding breaks invariance even with the mode on.** In FP32 with the mode, the first module whose output changed for the target was `layers.0.self_attn.o_proj`. That matmul is already invariant, so the change comes from its input, the attention result. When the target is padded, attention runs over a longer, partly masked row, and the result for the target's own positions is no longer bit for bit the same.
 
-**Decoding breaks it too, without any padding.** Next to shorter prompts the target is not padded at all, and its prompt logits were identical. But during decoding its logits changed from step 6 on, when its KV cache held 17 tokens. Only attention's batched matmul and softmax run outside the mode, so the likely cause is that one of them picks a different kernel for 4 sequences than for 1 at that length. The divergence finder only covers the prompt pass, so this part is inferred and not measured.
+**Decoding breaks it too, without any padding.** Next to shorter prompts the target is not padded at all, and its prompt logits were identical. But during decoding its logits changed from step 6 on, when its KV cache held 17 tokens. Only attention's batched matmul and softmax run outside the mode, so the likely cause is that one of them picks a different kernel for 4 sequences than for 1. 17 is one past 16, so the switch may happen when the key length crosses a tile boundary. The divergence finder only covers the prompt pass, so this part is inferred and not measured yet.
+
+**FP16 looking more stable here does not make it safer.** With the mode on and no padding, FP16 decode logits stayed identical for all 48 steps while FP32 changed from step 6. Two explanations fit. FP16 may round small differences away, which would stop working once a difference grows. Or FP16 attention may use a different kernel that does not switch at this length. Step 5 tests both precisions across prompt lengths to tell them apart. Until then, do not read this as FP16 being the better choice.
 
 **None of this changed the generated text in FP32.** All 48 tokens were the same in every FP32 layout, with and without the mode. The bit level differences were too small to flip a greedy choice in this example.
 
-**FP16 with left padding breaks outright on this stack.** Whenever the target was padded, FP16 output turned into a run of `!` from the first token, with and without the mode. `!` is token 0, which is what argmax returns when the logits are NaN. The likely cause is padding rows that are fully masked in FP16, which turn to NaN in layer 0 and leak into real positions through attention in layer 1. That matches the first divergence showing up in layer 1 for FP16 and layer 0 for FP32. The notebook did not save logit values, so the NaN part is not confirmed yet. Either way it is a correctness problem in FP16 eager attention with left padding (transformers 5.20), not a determinism result, and it means FP16 ragged batches could not be compared here.
+**FP16 with left padding broke under eager attention.** Whenever the target was padded, FP16 output turned into a run of `!` from the first token, with and without the mode. `!` is token 0, which is what argmax returns when the logits are NaN. With left padding and a causal mask, the first padded positions can attend to nothing, so their attention row is fully masked. In FP16 under eager attention such rows can turn into NaN, and in the next layer that NaN reaches real positions through attention, because a zero weight times NaN is still NaN. That matches the first divergence showing up in layer 1 for FP16 and layer 0 for FP32. This notebook used eager attention on purpose so the module hooks would fire. SDPA handles fully masked rows, so this is a side effect of that choice and not a result about T4 determinism. The notebook did not save logit values, so the NaN part is not confirmed yet. Step 5 reruns it with SDPA and saves the values.
 
 All numbers come from [results/step4_kaggle_Tesla_T4_20261221-054829.json](results/step4_kaggle_Tesla_T4_20261221-054829.json).
 
@@ -196,5 +198,5 @@ The notebooks are self contained so they run on a fresh Colab runtime without in
 
 ## Next
 
-1. Batch invariant attention: compute each sequence's attention over its own tokens only, so padding and batch size cannot change it. Then rerun the ragged test, and confirm the FP16 NaN cause.
+1. Step 5, the last inference step: rerun the ragged test with SDPA and save logit values, sweep prompt length to find where decode starts to differ, and run attention one sequence at a time to check whether that restores invariance in every layout.
 2. Move from inference to training: does batch dependent numerics change the outcome of a small RL run on a T4, and is the difference bigger than seed noise?
