@@ -96,7 +96,17 @@ The FP16 kernel has no `mma.sync` instructions, so it never uses the tensor core
 
 84 FP16 configs were tested: 14 tile shapes, 1 to 3 pipeline stages, and 4 or 8 warps. None of them used `mma.sync`. All of them were batch invariant and gave the same bits on every rerun.
 
-The configs split into two clear groups. The ones compiled with only 64 registers all spilled heavily and ran at 0.05 to 0.24 TFLOPS. The rest ran at 1.1 to 2.9 TFLOPS. The best was 64 x 64 x 32 tiles with 8 warps, at 2.9 TFLOPS with no spills, 50x faster than the default on the 4096 x 4096 test. Pipeline stages made almost no difference. I do not know yet why some configs get only 64 registers. That is an open question.
+The configs split into two clear groups. The ones compiled with only 64 registers all spilled heavily and ran at 0.05 to 0.24 TFLOPS. The rest ran at 1.1 to 2.9 TFLOPS. The best was 64 x 64 x 32 tiles with 8 warps, at 2.9 TFLOPS with no spills, 50x faster than the default on the 4096 x 4096 test. Pipeline stages made almost no difference.
+
+A simple estimate of the registers each thread needs predicts which group a config falls in. The FP32 accumulator needs `BLOCK_M x BLOCK_N / (32 x num_warps)` registers per thread and the A and B tiles add about `(BLOCK_M + BLOCK_N) x BLOCK_K / (64 x num_warps)`.
+
+| Estimated registers per thread | Registers the compiler gave | Spills |
+|---|---|---|
+| 14 to 48 | 190 to 255 | 0 to 90 |
+| 56 | 128 | about 520 |
+| 64 and up | always 64 | 590 to 12376 |
+
+This holds for all 84 configs. The default FP16 config (128 x 256 tiles, 8 warps) needs 128 registers per thread for the accumulator alone. It was given 64 and spilled the rest. The two best configs need 14 and 24. So on a T4, keep this estimate under about 48 when picking a tile size. Why the compiler gives fewer registers to kernels that need more is still an open question.
 
 ### Same bits from every config
 
@@ -120,11 +130,11 @@ The model ran with `eager` attention on prompts of 64 random token ids, all the 
 
 With plain PyTorch the logits for row 0 changed with every batch size, in FP16 and in FP32. A hook on every module found the first difference in `layers.0.self_attn.q_proj`, the first matmul in the model.
 
-With batch invariant mode on, all six batch sizes gave the same logits hash, in FP16 and FP32. The mode only replaces matmul, log softmax and mean. Attention's batched matmul and softmax still run on stock PyTorch, and they did not break invariance here.
+With batch invariant mode on, all six batch sizes gave the same logits hash, in FP16 and FP32. The mode only replaces matmul, log softmax and mean. Attention's batched matmul and softmax still run on stock PyTorch. In this test every prompt had the same length, with no padding and no KV cache, so each sequence only attends to itself and the attention shapes for row 0 never change. The only thing that changed was how many sequences went into one batched call, and that did not change the bits. Ragged batches with padding and decoding with a KV cache are not tested yet, and those are what real serving looks like.
 
 The library config and the retuned config gave the same logits hash for the whole model, so the step 2 retune carries over to a real model without changing a single bit. It cuts a batch 16 forward pass from 19.4 s to 1.2 s.
 
-Against plain FP32 at batch 1, both invariant FP16 setups agreed on the top token at all 64 positions, with a largest logit difference of 0.38. Plain FP16 agreed at 63 of 64 positions. Invariant FP32 was within 0.0004 of plain FP32.
+Against plain FP32 at batch 1, both invariant FP16 setups agreed on the top token at all 64 positions, with a largest logit difference of 0.38. Plain FP16 agreed at 63 of 64 positions. That is a single token out of 64, too small a sample to say either FP16 setup is more accurate. Invariant FP32 was within 0.0004 of plain FP32.
 
 Greedy generation of 32 tokens gave the same tokens at batch 1 and batch 8 in every setup, plain ones included. Random token prompts make the model repeat itself, so this test was too easy to tell the setups apart. A test with real text prompts is still to do.
 
@@ -156,5 +166,5 @@ The notebooks are self contained so they run on a fresh Colab runtime without in
 
 ## Next
 
-1. Generation with real text prompts, and timing of single token decode steps.
+1. Ragged batches: real text prompts of different lengths with padding, plus greedy decoding with a KV cache. This is the test that could show attention breaking invariance.
 2. Move from inference to training: does batch dependent numerics change the outcome of a small RL run on a T4, and is the difference bigger than seed noise?
