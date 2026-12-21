@@ -1,0 +1,11 @@
+# private notes
+docs/previous_conversation.md
+
+# python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+
+# os
+.DS_Store
