@@ -6,7 +6,7 @@ This project asks whether those techniques still work on an NVIDIA T4. The T4 is
 
 ## Main results so far
 
-1. **Batch invariant mode makes Qwen2.5 0.5B bitwise batch invariant on a T4, but only until padding or decoding enters.** With equal length prompts, all batch sizes gave identical logits in FP16 and FP32. Once the target prompt is padded, or after a few decode steps with a KV cache, the bits change again. The cause is attention, which the mode does not replace.
+1. **Full bitwise batch invariance for Qwen2.5 0.5B on a T4 needs two fixes together:** batch invariant mode for the matmuls, and attention run one sequence at a time. With both, a prompt got identical logits and identical logits at all 48 decode steps whether it ran alone, next to shorter prompts or padded next to longer ones, in FP32 and FP16. Either fix alone was not enough. With the mode alone, attention changes its result once the KV cache passes 16 tokens in FP32 or 72 in FP16, and in some padded or larger batches from the first token. In this simple Python loop the fully invariant setup costs 111 ms per generated token in FP32 and 71 ms in FP16, against about 30 ms for plain PyTorch.
 2. **Same bits on a different machine.** All 50 kernel cases from step 1 on Colab gave the same bits on a Kaggle T4 with a different GPU, driver, PyTorch version (2.11 vs 2.14) and Triton version (3.6 vs 3.8).
 3. **For the full model, FP32 is the cheapest invariant route.** A 64 token forward pass costs 2.8x plain FP16 at batch 1 and 6.7x at batch 16. Invariant FP16 with the library's own config costs 73x and 264x.
 4. **The published FP16 batch invariant kernel never touches the T4's tensor cores.** On SM75, Triton 3.8 compiles its FP16 matmul to plain FMA instructions, and the default launch config spills about 5000 values out of registers into slow local memory. That is why a single FP16 matmul runs 345x to 570x slower than cuBLAS.
@@ -164,13 +164,48 @@ The target prompt, "The old lighthouse keeper climbed the stairs every evening a
 
 **Decoding breaks it too, without any padding.** Next to shorter prompts the target is not padded at all, and its prompt logits were identical. But during decoding its logits changed from step 6 on, when its KV cache held 17 tokens. Only attention's batched matmul and softmax run outside the mode, so the likely cause is that one of them picks a different kernel for 4 sequences than for 1. 17 is one past 16, so the switch may happen when the key length crosses a tile boundary. The divergence finder only covers the prompt pass, so this part is inferred and not measured yet.
 
-**FP16 looking more stable here does not make it safer.** With the mode on and no padding, FP16 decode logits stayed identical for all 48 steps while FP32 changed from step 6. Two explanations fit. FP16 may round small differences away, which would stop working once a difference grows. Or FP16 attention may use a different kernel that does not switch at this length. Step 5 tests both precisions across prompt lengths to tell them apart. Until then, do not read this as FP16 being the better choice.
+**FP16 looking more stable here does not make it safer.** With the mode on and no padding, FP16 decode logits stayed identical for all 48 steps while FP32 changed from step 6. Two explanations fit. FP16 may round small differences away, which would stop working once a difference grows. Or FP16 attention may use a different kernel that does not switch at this length. Step 5 answered this. FP16 attention switches at a KV cache of 73 tokens instead of 17, and this test never got that far. FP16 is not more stable, its threshold is just later.
 
 **None of this changed the generated text in FP32.** All 48 tokens were the same in every FP32 layout, with and without the mode. The bit level differences were too small to flip a greedy choice in this example.
 
-**FP16 with left padding broke under eager attention.** Whenever the target was padded, FP16 output turned into a run of `!` from the first token, with and without the mode. `!` is token 0, which is what argmax returns when the logits are NaN. With left padding and a causal mask, the first padded positions can attend to nothing, so their attention row is fully masked. In FP16 under eager attention such rows can turn into NaN, and in the next layer that NaN reaches real positions through attention, because a zero weight times NaN is still NaN. That matches the first divergence showing up in layer 1 for FP16 and layer 0 for FP32. This notebook used eager attention on purpose so the module hooks would fire. SDPA handles fully masked rows, so this is a side effect of that choice and not a result about T4 determinism. The notebook did not save logit values, so the NaN part is not confirmed yet. Step 5 reruns it with SDPA and saves the values.
+**FP16 with left padding broke under eager attention.** Whenever the target was padded, FP16 output turned into a run of `!` from the first token, with and without the mode. `!` is token 0, which is what argmax returns when the logits are NaN. With left padding and a causal mask, the first padded positions can attend to nothing, so their attention row is fully masked. In FP16 under eager attention such rows can turn into NaN, and in the next layer that NaN reaches real positions through attention, because a zero weight times NaN is still NaN. That matches the first divergence showing up in layer 1 for FP16 and layer 0 for FP32. This notebook used eager attention on purpose so the module hooks would fire. SDPA handles fully masked rows, so this is a side effect of that choice and not a result about T4 determinism. Step 5 confirmed it: the target's padded positions turn to NaN at layer 1, its real tokens at layer 2, and all its logits end up NaN. With SDPA the `!` output went away.
 
 All numbers come from [results/step4_kaggle_Tesla_T4_20261221-054829.json](results/step4_kaggle_Tesla_T4_20261221-054829.json).
+
+## Step 5: attention is the last source
+
+[notebooks/05_attention.ipynb](notebooks/05_attention.ipynb) ran on Kaggle with the same target prompt and layouts as step 4.
+
+### Attention one sequence at a time
+
+`per_sequence_attention` replaces eager attention with a Python loop. For each sequence in the batch it keeps only that sequence's real tokens, runs normal eager attention on it alone, and writes the result back. On CPU it matches normal attention to within 2.4e-7. The table shows whether the target got exactly the same prompt logits and the same logits at all 48 decode steps as when it ran alone.
+
+| Setup | Next to shorter | Padded next to longer | Mixed batch of 8 | ms per token, alone / batch of 8 |
+|---|---|---|---|---|
+| FP32, plain | no | no | no | 29 / 35 |
+| FP32, per sequence attention only | no | no | no | 37 / 128 |
+| FP32, invariant mode only | no, from decode step 6 | no | no | 96 / 99 |
+| FP32, mode and per sequence attention | **yes** | **yes** | **yes** | 111 / 198 |
+| FP16, plain | no | no, NaN | no, NaN | 31 / 32 |
+| FP16, per sequence attention only | no | no | no | 40 / 133 |
+| FP16, invariant mode only | yes | no, NaN | no, NaN | 59 / 62 |
+| FP16, mode and per sequence attention | **yes** | **yes** | **yes** | 71 / 167 |
+
+Only the combination matches in every layout, in both precisions. The matmuls and attention both depend on the batch, and fixing one leaves the other. Running attention per sequence also removes the FP16 NaN problem, since padded positions are never computed. The loop is slow because it runs one small attention call per sequence per layer. A real kernel would not need to be.
+
+### Where attention starts to differ
+
+The target was cut to N tokens from one sentence, for N from 5 to 35, and decoded next to 3 shorter prompts with the mode on, so the target was never padded. For each N, the first decode step whose logits differed from running alone gives the KV cache length at that point.
+
+In FP32, every N from 5 to 13 first differed at a cache length of exactly 17, at batch 2 and batch 4. For N of 17 and up it differed at the first decode step. In FP16 the switch came at a cache length of 73 for every N that got that far (27, 31 and 35). Shorter prompts never reached 73 within 48 tokens and stayed identical. So batched attention changes its result once the key length passes 16 in FP32 and 72 in FP16, when the batch has more than one sequence.
+
+There are exceptions at the prompt itself. A 15 token prompt in a batch of 4 differed from the start in both precisions, a 13 token prompt did in FP16, and an 11 token prompt in a batch of 8 did in both. So the batch size and prompt length can also trigger a different attention kernel during the prompt pass. In all these cases the generated tokens stayed the same.
+
+### SDPA and NaN
+
+With SDPA attention the FP16 output was fine in every layout, with no NaN. That confirms the step 4 NaN came from eager attention with fully masked padded rows. SDPA did not help invariance. With or without the mode, the target's logits differed from the first token in every layout.
+
+All numbers come from [results/step5_kaggle_Tesla_T4_20261221-061429.json](results/step5_kaggle_Tesla_T4_20261221-061429.json).
 
 ## Run it yourself
 
@@ -198,5 +233,4 @@ The notebooks are self contained so they run on a fresh Colab runtime without in
 
 ## Next
 
-1. Step 5, the last inference step: rerun the ragged test with SDPA and save logit values, sweep prompt length to find where decode starts to differ, and run attention one sequence at a time to check whether that restores invariance in every layout.
-2. Move from inference to training: does batch dependent numerics change the outcome of a small RL run on a T4, and is the difference bigger than seed noise?
+The inference part is done. Next is training: does batch dependent numerics change the outcome of a small RL run on a T4, and is the difference bigger than seed noise?
