@@ -233,4 +233,4 @@ The notebooks are self contained so they run on a fresh Colab runtime without in
 
 ## Next
 
-The inference part is done. Next is training: does batch dependent numerics change the outcome of a small RL run on a T4, and is the difference bigger than seed noise?
+The inference part is done. Next is training. With the seed held fixed, change only how many rollouts are generated per call. That leaves the algorithm the same and changes only the numerics. Does it change the outcome of a small GRPO run on a T4, and is the change as large as changing the seed? [notebooks/06_rl_pilot.ipynb](notebooks/06_rl_pilot.ipynb) is a pilot that measures run time and checks that the setup is exactly reproducible before the full experiment.
