@@ -162,7 +162,7 @@ The target prompt, "The old lighthouse keeper climbed the stairs every evening a
 
 **Padding breaks invariance even with the mode on.** In FP32 with the mode, the first module whose output changed for the target was `layers.0.self_attn.o_proj`. That matmul is already invariant, so the change comes from its input, the attention result. When the target is padded, attention runs over a longer, partly masked row, and the result for the target's own positions is no longer bit for bit the same.
 
-**Decoding breaks it too, without any padding.** Next to shorter prompts the target is not padded at all, and its prompt logits were identical. But during decoding its logits changed from step 6 on, when its KV cache held 17 tokens. Only attention's batched matmul and softmax run outside the mode, so the likely cause is that one of them picks a different kernel for 4 sequences than for 1. 17 is one past 16, so the switch may happen when the key length crosses a tile boundary. The divergence finder only covers the prompt pass, so this part is inferred and not measured yet.
+**Decoding breaks it too, without any padding.** Next to shorter prompts the target is not padded at all, and its prompt logits were identical. But during decoding its logits changed from step 6 on, when its KV cache held 17 tokens. Only attention's batched matmul and softmax run outside the mode, so the likely cause is that one of them picks a different kernel for 4 sequences than for 1. The divergence finder only covers the prompt pass, so this part is inferred here. Step 5 measures it.
 
 **FP16 looking more stable here does not make it safer.** With the mode on and no padding, FP16 decode logits stayed identical for all 48 steps while FP32 changed from step 6. Two explanations fit. FP16 may round small differences away, which would stop working once a difference grows. Or FP16 attention may use a different kernel that does not switch at this length. Step 5 answered this. FP16 attention switches at a KV cache of 73 tokens instead of 17, and this test never got that far. FP16 is not more stable, its threshold is just later.
 
@@ -197,9 +197,19 @@ Only the combination matches in every layout, in both precisions. The matmuls an
 
 The target was cut to N tokens from one sentence, for N from 5 to 35, and decoded next to 3 shorter prompts with the mode on, so the target was never padded. For each N, the first decode step whose logits differed from running alone gives the KV cache length at that point.
 
-In FP32, every N from 5 to 13 first differed at a cache length of exactly 17, at batch 2 and batch 4. For N of 17 and up it differed at the first decode step. In FP16 the switch came at a cache length of 73 for every N that got that far (27, 31 and 35). Shorter prompts never reached 73 within 48 tokens and stayed identical. So batched attention changes its result once the key length passes 16 in FP32 and 72 in FP16, when the batch has more than one sequence.
+The prompt pass and the decode steps behave differently, so they are two separate findings. In the prompt pass the query has N rows. In a decode step it has 1 row. Those are different matmul shapes, and they can select different kernels.
 
-There are exceptions at the prompt itself. A 15 token prompt in a batch of 4 differed from the start in both precisions, a 13 token prompt did in FP16, and an 11 token prompt in a batch of 8 did in both. So the batch size and prompt length can also trigger a different attention kernel during the prompt pass. In all these cases the generated tokens stayed the same.
+**Decode steps.** In FP32, whenever the prompt pass matched, the first difference came when the KV cache passed 16 tokens. For N from 5 to 13 that was at a cache length of exactly 17, at batch 2 and batch 4. For N of 17 and up the prompt logits were identical even though the key length was already past 16, and the first difference came at the first decode step. In FP16 the first difference came at a cache length of 73 for every N that got that far (27, 31 and 35). Shorter prompts never reached 73 within 48 tokens and stayed identical. 17 fits a 16 element boundary but 73 fits no power of two, so one tile rule does not explain both. I am calling these kernel selection thresholds and have not found what drives them.
+
+**Prompt pass.** There is no clean threshold here. These cases differed from the very first logits:
+
+| N | batch | FP32 | FP16 |
+|---|---|---|---|
+| 11 | 8 | differs | differs |
+| 13 | 4 | same | differs |
+| 15 | 4 | differs | differs |
+
+In FP16 the prompt pass was identical for N of 5, 7, 9 and 11, differed for 13 and 15, and was identical again for 17, 19 and 23. That does not grow with prompt length, and I have no explanation for it yet. In every case the generated tokens stayed the same.
 
 ### SDPA and NaN
 
