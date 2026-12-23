@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "t4det"
-version = "0.1.0"
+version = "0.2.0"
 description = "Bitwise determinism checks for GPU kernels on commodity hardware"
 readme = "README.md"
 license = { text = "MIT" }

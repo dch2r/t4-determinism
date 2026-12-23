@@ -199,7 +199,7 @@ The target was cut to N tokens from one sentence, for N from 5 to 35, and decode
 
 The prompt pass and the decode steps behave differently, so they are two separate findings. In the prompt pass the query has N rows. In a decode step it has 1 row. Those are different matmul shapes, and they can select different kernels.
 
-**Decode steps.** In FP32, whenever the prompt pass matched, the first difference came when the KV cache passed 16 tokens. For N from 5 to 13 that was at a cache length of exactly 17, at batch 2 and batch 4. For N of 17 and up the prompt logits were identical even though the key length was already past 16, and the first difference came at the first decode step. In FP16 the first difference came at a cache length of 73 for every N that got that far (27, 31 and 35). Shorter prompts never reached 73 within 48 tokens and stayed identical. 17 fits a 16 element boundary but 73 fits no power of two, so one tile rule does not explain both. I am calling these kernel selection thresholds and have not found what drives them.
+**Decode steps.** In FP32 the first difference always came when the KV cache passed 16 tokens. For N from 5 to 13 that was at a cache length of exactly 17, at batch 2 and batch 4. For N of 17 and up the prompt logits were identical even though the key length was already past 16, and the first difference came at the first decode step. In FP16 the first difference came at a cache length of 73 for every N that got that far (27, 31 and 35). Shorter prompts never reached 73 within 48 tokens and stayed identical. 17 fits a 16 element boundary but 73 fits no power of two, so one tile rule does not explain both. I am calling these kernel selection thresholds and have not found what drives them.
 
 **Prompt pass.** There is no clean threshold here. These cases differed from the very first logits:
 
@@ -233,14 +233,25 @@ It lists every kernel, dtype and shape whose row 0 hash changed, plus any change
 ## Layout
 
 ```
-src/t4det/    hashing, batch invariance check, timing, run comparison
-tests/        CPU tests for the harness (pip install -e ".[dev]" then pytest)
-notebooks/    one notebook per step, made to run on a Colab T4
+src/t4det/    the tested package
+tests/        CPU tests (pip install -e ".[dev]" then pytest)
+notebooks/    one notebook per step, made to run on a Colab or Kaggle T4
 results/      raw JSON from every GPU run
 ```
 
-The notebooks are self contained so they run on a fresh Colab runtime without installing anything. `t4det` holds the same logic as a tested package for use outside Colab.
+| Module | What it does |
+|---|---|
+| `hashing` | SHA256 of a tensor's raw bytes |
+| `invariance` | checks that row 0 of a matmul has the same bits at every batch size |
+| `compare` | compares two result files, also the `t4det-compare` command |
+| `attention` | runs Qwen2 eager attention one sequence at a time (step 5) |
+| `divergence` | finds the first module where two batch layouts give different bits (steps 3 and 4) |
+| `tiles` | the register estimate and the best FP16 configs for a T4 (step 2), tested against all 84 measured configs |
+| `sampling` | sampling with one fixed random number per rollout and position, so batch size changes only the numerics |
+| `rl` | LoRA, the GSM8K reward and one GRPO step |
+
+Notebooks 01 to 06 are self contained, because they ran while this repo was private. They are kept as they ran. Later notebooks install `t4det` from GitHub.
 
 ## Next
 
-The inference part is done. Next is training. With the seed held fixed, change only how many rollouts are generated per call. That leaves the algorithm the same and changes only the numerics. Does it change the outcome of a small GRPO run on a T4, and is the change as large as changing the seed? [notebooks/06_rl_pilot.ipynb](notebooks/06_rl_pilot.ipynb) is a pilot that measures run time and checks that the setup is exactly reproducible before the full experiment.
+The inference part is done. Next is training. With the seed held fixed, change only how many rollouts are generated per call. That leaves the algorithm the same and changes only the numerics. Does it change the outcome of a small GRPO run on a T4, and is the change as large as changing the seed? [notebooks/06_rl_pilot.ipynb](notebooks/06_rl_pilot.ipynb) is a pilot that measures run time and checks that the setup is exactly reproducible before the full experiment. 
