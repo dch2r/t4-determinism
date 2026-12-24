@@ -4,9 +4,13 @@ Recent work on deterministic LLM inference and RL training makes GPU results bit
 
 This project asks whether those techniques still work on an NVIDIA T4. The T4 is a Turing GPU (SM75) with no native BF16 support. It is also the free GPU on Colab and Kaggle, so it is what a lot of people actually use.
 
+**In short.** On a free T4 GPU, a prompt can give the exact same output bits no matter what else is in its batch, but only when both the matmuls and attention are made batch invariant. That matters for RL training. With plain kernels, changing only how many rollouts a GRPO run generates per call changed the trained model about as much as changing the random seed. Single runs then gave confident verdicts in opposite directions. With everything held fixed, training runs reproduced bit for bit across sessions and GPUs.
+
+![Same seed, only the batch size changes: two seeds give opposite significant verdicts, and a batch size change flips about as many test questions as a new seed](figures/batch_vs_seed.png)
+
 ## Main results
 
-1. **Full bitwise batch invariance for Qwen2.5 0.5B on a T4 needs two fixes together:** batch invariant mode for the matmuls, and attention run one sequence at a time. With both, a prompt got identical logits and identical logits at all 48 decode steps whether it ran alone, next to shorter prompts or padded next to longer ones, in FP32 and FP16. Either fix alone was not enough. With the mode alone, attention changes its result once the KV cache passes 16 tokens in FP32 or 72 in FP16, and in some padded or larger batches from the first token. In this simple Python loop the fully invariant setup costs 111 ms per generated token in FP32 and 71 ms in FP16, against about 30 ms for plain PyTorch.
+1. **Full bitwise batch invariance for Qwen2.5 0.5B on a T4 needs two fixes together:** batch invariant mode for the matmuls, and attention run one sequence at a time. With both, a prompt got identical prompt logits and identical logits at all 48 decode steps whether it ran alone, next to shorter prompts or padded next to longer ones, in FP32 and FP16. Either fix alone was not enough. With the mode alone, attention changes its result once the KV cache passes 16 tokens in FP32 or 72 in FP16, and in some padded or larger batches from the first token. In this simple Python loop the fully invariant setup costs 111 ms per generated token in FP32 and 71 ms in FP16, against about 30 ms for plain PyTorch.
 2. **Same bits on a different machine.** All 50 kernel cases from step 1 on Colab gave the same bits on a Kaggle T4 with a different GPU, driver, PyTorch version (2.11 vs 2.14) and Triton version (3.6 vs 3.8).
 3. **For the full model, FP32 is the cheapest invariant route.** A 64 token forward pass costs 2.8x plain FP16 at batch 1 and 6.7x at batch 16. Invariant FP16 with the library's own config costs 73x and 264x.
 4. **The published FP16 batch invariant kernel never touches the T4's tensor cores.** On SM75, Triton 3.8 compiles its FP16 matmul to plain FMA instructions, and the default launch config spills about 5000 values out of registers into slow local memory. That is why a single FP16 matmul runs 345x to 570x slower than cuBLAS.
@@ -319,6 +323,13 @@ t4det-compare results/run_a.json results/run_b.json
 
 It lists every kernel, dtype and shape whose row 0 hash changed, plus any change in GPU, driver, PyTorch or Triton version.
 
+To rerun the RL experiment, import [notebooks/07_rl_seeds.ipynb](notebooks/07_rl_seeds.ipynb) into Kaggle, choose GPU T4 x2 with Internet on, and use Save Version with Save & Run All. It installs `t4det` from this repo at a pinned commit and runs all 11 jobs in about 6 hours. Download the `step7_*.json` from the version's Output. To redraw the figure from it:
+
+```
+pip install matplotlib signalfloor
+python scripts/plot_step7.py results/step7_kaggle_Tesla_T4_20261224-060246.json figures/batch_vs_seed.png
+```
+
 ## Layout
 
 ```
@@ -326,6 +337,8 @@ src/t4det/    the tested package
 tests/        CPU tests (pip install -e ".[dev]" then pytest)
 notebooks/    one notebook per step, made to run on a Colab or Kaggle T4
 results/      raw JSON from every GPU run
+scripts/      the script that draws the figure
+figures/      the figure in this README
 ```
 
 | Module | What it does |
