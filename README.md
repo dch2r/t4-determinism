@@ -11,6 +11,7 @@ This project asks whether those techniques still work on an NVIDIA T4. The T4 is
 3. **For the full model, FP32 is the cheapest invariant route.** A 64 token forward pass costs 2.8x plain FP16 at batch 1 and 6.7x at batch 16. Invariant FP16 with the library's own config costs 73x and 264x.
 4. **The published FP16 batch invariant kernel never touches the T4's tensor cores.** On SM75, Triton 3.8 compiles its FP16 matmul to plain FMA instructions, and the default launch config spills about 5000 values out of registers into slow local memory. That is why a single FP16 matmul runs 345x to 570x slower than cuBLAS.
 5. **A different launch config makes that kernel 44x faster with the exact same bits.** All 84 configs tested gave the same bits on every shape.
+6. **The same holds for training.** In a small GRPO run with LoRA, the fully invariant setup produced identical rollouts and identical weights whether it generated 16 or 64 rollouts per call. With plain kernels the two batch sizes sampled different tokens from the very first step, before any weights had changed.
 
 ### Full model
 
@@ -217,6 +218,40 @@ With SDPA attention the FP16 output was fine in every layout, with no NaN. That 
 
 All numbers come from [results/step5_kaggle_Tesla_T4_20261221-061429.json](results/step5_kaggle_Tesla_T4_20261221-061429.json).
 
+## Step 6: an RL pilot
+
+[notebooks/06_rl_pilot.ipynb](notebooks/06_rl_pilot.ipynb) trains Qwen2.5 0.5B Instruct in FP32 with LoRA (rank 16) on GSM8K with GRPO. Each step samples 8 answers for each of 8 questions, so 64 rollouts of up to 256 tokens, then does one update. Every sampled token uses its own fixed random number, indexed by rollout and position. So generating 16 or 64 rollouts per call changes the numerics and nothing else. The run was on a Kaggle T4.
+
+This is a pilot with one run per setting. It answers three questions and measures no effect sizes.
+
+**A run repeats exactly.** A rerun of the reference matched it in every sampled token and every LoRA weight for all 5 steps compared.
+
+**Batch size changes a plain run from the first step.** With plain kernels, 16 and 64 rollouts per call gave different samples at step 0, when both runs still had identical weights. From then on they are different runs. With batch invariant mode plus per sequence attention, the two batch sizes gave identical samples and identical weights at every step (3 steps each, because this path is slow).
+
+**Time per step**
+
+| Setup | Rollouts per call | Seconds per step |
+|---|---|---|
+| plain | 16 | 105 |
+| plain | 64 | 40 |
+| invariant | 16 | 570 |
+| invariant | 64 | 438 |
+
+Greedy evaluation on 200 test questions took about 5 minutes. All 1319 would take about 33.
+
+**Eval scores, for sizing only**
+
+| Run | Accuracy on 200 test questions |
+|---|---|
+| base model | 31.5% |
+| seed 0, 16 per call | 46.5% |
+| seed 0, 64 per call | 41.5% |
+| seed 1, 16 per call | 44.5% |
+
+Training helped. [signalfloor](https://pypi.org/project/signalfloor/) calls base to seed 0 an improvement, with bounds of +7 to +24 points. The other gaps are inconclusive. Seed 0 at 16 against 64 per call gives bounds of −14 to +4 points, and seed 0 against seed 1 gives −11 to +6. Changing the batch size flipped the score on 38 of 200 questions, and changing the seed flipped 36. So in this one pair, a batch size change disturbed the result about as much as a new seed. Whether that holds is what the full experiment will test.
+
+All numbers come from [results/step6_kaggle_Tesla_T4_20261223-203059.json](results/step6_kaggle_Tesla_T4_20261223-203059.json).
+
 ## Run it yourself
 
 Open [notebooks/01_kernel_check.ipynb](notebooks/01_kernel_check.ipynb) in Colab, pick a T4 runtime and run all cells. It takes about 10 minutes and downloads a JSON file with every result. It does not pip install anything, so the Colab PyTorch stays as it is.
@@ -254,4 +289,4 @@ Notebooks 01 to 06 are self contained, because they ran while this repo was priv
 
 ## Next
 
-The inference part is done. Next is training. With the seed held fixed, change only how many rollouts are generated per call. That leaves the algorithm the same and changes only the numerics. Does it change the outcome of a small GRPO run on a T4, and is the change as large as changing the seed? [notebooks/06_rl_pilot.ipynb](notebooks/06_rl_pilot.ipynb) is a pilot that measures run time and checks that the setup is exactly reproducible before the full experiment. 
+The full experiment. Several seeds at 16 and at 64 rollouts per call with plain kernels, each evaluated on all 1319 GSM8K test questions. The question is whether the batch size changes a run by more than a new seed does, or acts like one. The seed count is set from the spread measured in the pilot.
