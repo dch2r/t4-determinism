@@ -4,7 +4,7 @@ Recent work on deterministic LLM inference and RL training makes GPU results bit
 
 This project asks whether those techniques still work on an NVIDIA T4. The T4 is a Turing GPU (SM75) with no native BF16 support. It is also the free GPU on Colab and Kaggle, so it is what a lot of people actually use.
 
-## Main results so far
+## Main results
 
 1. **Full bitwise batch invariance for Qwen2.5 0.5B on a T4 needs two fixes together:** batch invariant mode for the matmuls, and attention run one sequence at a time. With both, a prompt got identical logits and identical logits at all 48 decode steps whether it ran alone, next to shorter prompts or padded next to longer ones, in FP32 and FP16. Either fix alone was not enough. With the mode alone, attention changes its result once the KV cache passes 16 tokens in FP32 or 72 in FP16, and in some padded or larger batches from the first token. In this simple Python loop the fully invariant setup costs 111 ms per generated token in FP32 and 71 ms in FP16, against about 30 ms for plain PyTorch.
 2. **Same bits on a different machine.** All 50 kernel cases from step 1 on Colab gave the same bits on a Kaggle T4 with a different GPU, driver, PyTorch version (2.11 vs 2.14) and Triton version (3.6 vs 3.8).
@@ -12,6 +12,7 @@ This project asks whether those techniques still work on an NVIDIA T4. The T4 is
 4. **The published FP16 batch invariant kernel never touches the T4's tensor cores.** On SM75, Triton 3.8 compiles its FP16 matmul to plain FMA instructions, and the default launch config spills about 5000 values out of registers into slow local memory. That is why a single FP16 matmul runs 345x to 570x slower than cuBLAS.
 5. **A different launch config makes that kernel 44x faster with the exact same bits.** All 84 configs tested gave the same bits on every shape.
 6. **The same holds for training.** In a small GRPO run with LoRA, the fully invariant setup produced identical rollouts and identical weights whether it generated 16 or 64 rollouts per call. With plain kernels the two batch sizes sampled different tokens from the very first step, before any weights had changed.
+7. **With plain kernels, the generation batch size acts like a hidden random seed.** Over 5 seeds, changing only the rollouts per call from 16 to 64 flipped the score on 306 of 1319 test questions on average, against 315 for changing the seed. It had no consistent effect on accuracy (+0.8 points on average, t = 0.48). But single pairs looked decisive both ways. For seed 0 a paired test called the change a significant drop of 4.9 points, and for seed 1 a significant gain of 4.7 points. Training runs also reproduced bit for bit across sessions and GPUs.
 
 ### Full model
 
@@ -252,6 +253,59 @@ Training helped. [signalfloor](https://pypi.org/project/signalfloor/) calls base
 
 All numbers come from [results/step6_kaggle_Tesla_T4_20261223-203059.json](results/step6_kaggle_Tesla_T4_20261223-203059.json).
 
+## Step 7: batch size against seed
+
+[notebooks/07_rl_seeds.ipynb](notebooks/07_rl_seeds.ipynb) repeats the pilot setup with 5 seeds, each trained at 16 and at 64 rollouts per generate call with plain kernels, 30 steps per run. Every run and the base model were evaluated greedily on all 1319 GSM8K test questions. The code comes from the `t4det` package, pinned to a commit. The two T4s of one Kaggle session ran the 11 jobs from a shared queue in 5.7 hours.
+
+### Same bits in a new session
+
+Seed 0 at 16 and at 64 per call reproduced the step 6 pilot exactly. Every sampled token and every LoRA weight matched at all 30 steps, and so did the score on every eval question the two steps share. This ran in a different Kaggle session on different physical T4s.
+
+### Accuracy
+
+| Seed | 16 per call | 64 per call | 64 minus 16 |
+|---|---|---|---|
+| 0 | 45.7% | 40.8% | −4.9 |
+| 1 | 44.7% | 49.4% | +4.7 |
+| 2 | 43.1% | 42.4% | −0.8 |
+| 3 | 45.0% | 48.3% | +3.3 |
+| 4 | 43.3% | 45.0% | +1.7 |
+| mean | 44.4% | 45.2% | +0.8 |
+
+The base model scored 28.7%. Every trained run beat it by 12 to 21 points.
+
+Across the 5 seeds the batch size had no consistent effect. The mean difference of +0.8 points has t = 0.48. The spread was larger at 64 per call (standard deviation 3.7 points against 1.1), but 5 runs per setting are too few to call that real.
+
+### One pair at a time
+
+[signalfloor](https://pypi.org/project/signalfloor/) compares two runs question by question. On each same seed pair:
+
+| Seed | Change from 16 to 64 per call | Bounds | Verdict |
+|---|---|---|---|
+| 0 | −4.9 | −8.6 to −1.3 | regression |
+| 1 | +4.7 | +1.2 to +8.2 | improvement |
+| 2 | −0.8 | −4.3 to +2.7 | inconclusive |
+| 3 | +3.3 | −0.3 to +6.9 | inconclusive |
+| 4 | +1.7 | −2.0 to +5.6 | inconclusive |
+
+The same change, with the same seed and the same code, gave a significant drop for one seed and a significant gain for another. Both verdicts are correct about what they measure. The two trained models really do differ on these questions. But the bounds cover the choice of test questions, not the randomness of training, and the difference here comes only from batch dependent numerics during generation. A single run per setting cannot separate the two. Several seeds can.
+
+### A new seed or a new batch size
+
+| Pair | Questions whose score flipped, of 1319 |
+|---|---|
+| same seed, 16 vs 64 per call (5 pairs) | 306 on average, 286 to 339 |
+| different seeds, 16 per call (10 pairs) | 322 on average |
+| different seeds, 64 per call (10 pairs) | 307 on average |
+
+Changing only the batch size moved the result about as far as starting from a new seed. With plain kernels on a T4, the generation batch size behaves like a hidden random seed.
+
+### Time
+
+At 16 per call a training step took about 100 seconds, and at 64 about 40. Greedy evaluation of all 1319 questions took 19 to 31 minutes. The invariant setup made a step 5x slower at 16 per call and 11x slower at 64 in step 6, so these runs used plain kernels. The point here is to measure what plain kernels do.
+
+All numbers come from [results/step7_kaggle_Tesla_T4_20261224-060246.json](results/step7_kaggle_Tesla_T4_20261224-060246.json).
+
 ## Run it yourself
 
 Open [notebooks/01_kernel_check.ipynb](notebooks/01_kernel_check.ipynb) in Colab, pick a T4 runtime and run all cells. It takes about 10 minutes and downloads a JSON file with every result. It does not pip install anything, so the Colab PyTorch stays as it is.
@@ -289,4 +343,7 @@ Notebooks 01 to 06 are self contained, because they ran while this repo was priv
 
 ## Next
 
-The full experiment. Several seeds at 16 and at 64 rollouts per call with plain kernels, each evaluated on all 1319 GSM8K test questions. The question is whether the batch size changes a run by more than a new seed does, or acts like one. The seed count is set from the spread measured in the pilot.
+The full study is done. Open directions:
+
+* A batch invariant attention kernel in Triton, to replace the slow per sequence loop.
+* Whether the hidden seed effect from batch size grows over longer runs, and how much it adds to the seed spread when both vary.
